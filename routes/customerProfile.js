@@ -8,9 +8,9 @@ const requireCustomerAuth = require("../middleware/requireCustomerAuth");
 
 router.use(requireCustomerAuth); // every route below requires a valid customer login
 
+const ID_PATTERN = /^\d+$/;
+
 // GET /api/customer/profile
-// Includes the zone NAME (joined in) alongside zone_id, so the app
-// doesn't need a second request just to show "Okitipupa" instead of "2".
 router.get("/profile", async (req, res) => {
   try {
     const result = await db.query(
@@ -54,28 +54,33 @@ router.patch("/profile", async (req, res) => {
   }
 });
 
+const ITEMS_SQL = `
+  COALESCE((
+    SELECT json_agg(
+      json_build_object(
+        'menu_item_id', oi.menu_item_id,
+        'name', mi.name,
+        'quantity', oi.quantity,
+        'price', oi.price_at_purchase
+      ) ORDER BY oi.id)
+    FROM order_items oi
+    LEFT JOIN menu_items mi ON mi.id = oi.menu_item_id
+    WHERE oi.order_id = o.id
+  ), '[]'::json) AS items`;
+
 // GET /api/customer/orders
-// Returns the logged-in customer's own order history, most recent first -
-// same shape as the vendor's order list (items joined in).
+// The logged-in customer's own orders, newest first (latest 100).
 router.get("/orders", async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT
-         o.*,
-         v.name AS vendor_name,
-         COALESCE(
-           json_agg(
-             json_build_object('name', mi.name, 'quantity', oi.quantity)
-           ) FILTER (WHERE oi.id IS NOT NULL),
-           '[]'
-         ) AS items
+      `SELECT o.id, o.status, o.payment_status, o.total_amount, o.delivery_fee,
+              o.created_at, o.vendor_id, v.name AS vendor_name,
+              ${ITEMS_SQL}
        FROM orders o
-       LEFT JOIN order_items oi ON oi.order_id = o.id
-       LEFT JOIN menu_items mi ON mi.id = oi.menu_item_id
        LEFT JOIN vendors v ON v.id = o.vendor_id
        WHERE o.customer_id = $1
-       GROUP BY o.id, v.name
-       ORDER BY o.created_at DESC`,
+       ORDER BY o.created_at DESC, o.id DESC
+       LIMIT 100`,
       [req.customerId],
     );
     res.json(result.rows);
@@ -84,6 +89,97 @@ router.get("/orders", async (req, res) => {
     res
       .status(500)
       .json({ error: "Something went wrong fetching your orders" });
+  }
+});
+
+// GET /api/customer/orders/:id
+// One of this customer's orders in full, with its status timeline.
+router.get("/orders/:id", async (req, res) => {
+  if (!ID_PATTERN.test(req.params.id)) {
+    return res.status(400).json({ error: "Invalid order" });
+  }
+  const id = parseInt(req.params.id, 10);
+
+  try {
+    const orderResult = await db.query(
+      `SELECT o.id, o.status, o.payment_status, o.total_amount, o.delivery_fee,
+              o.created_at, o.vendor_id, o.customer_name, o.customer_phone,
+              o.delivery_address, o.notes, v.name AS vendor_name,
+              v.delivery_time_estimate,
+              ${ITEMS_SQL}
+       FROM orders o
+       LEFT JOIN vendors v ON v.id = o.vendor_id
+       WHERE o.id = $1 AND o.customer_id = $2`,
+      [id, req.customerId],
+    );
+    if (orderResult.rows.length === 0) {
+      return res.status(404).json({ error: "Order not found" });
+    }
+
+    const historyResult = await db.query(
+      `SELECT status, created_at
+       FROM order_status_history
+       WHERE order_id = $1
+       ORDER BY created_at, id`,
+      [id],
+    );
+
+    res.json({ ...orderResult.rows[0], history: historyResult.rows });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Something went wrong fetching this order" });
+  }
+});
+
+// PATCH /api/customer/orders/:id/received
+// The customer confirms the food arrived. Only an order that is "on the way"
+// (picked_up) can be marked delivered. Vendors cannot do this.
+router.patch("/orders/:id/received", async (req, res) => {
+  if (!ID_PATTERN.test(req.params.id)) {
+    return res.status(400).json({ error: "Invalid order" });
+  }
+  const id = parseInt(req.params.id, 10);
+
+  const client = await db.getClient();
+  try {
+    await client.query("BEGIN");
+    const current = await client.query(
+      "SELECT status FROM orders WHERE id = $1 AND customer_id = $2 FOR UPDATE",
+      [id, req.customerId],
+    );
+    if (current.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "Order not found" });
+    }
+    if (current.rows[0].status === "delivered") {
+      await client.query("ROLLBACK");
+      return res.json({ id, status: "delivered" });
+    }
+    if (current.rows[0].status !== "picked_up") {
+      await client.query("ROLLBACK");
+      return res
+        .status(409)
+        .json({
+          error: "You can confirm delivery once the order is on its way",
+        });
+    }
+    await client.query(
+      "UPDATE orders SET status = 'delivered', updated_at = NOW() WHERE id = $1",
+      [id],
+    );
+    await client.query(
+      `INSERT INTO order_status_history (order_id, status, changed_by_type, changed_by_id)
+       VALUES ($1, 'delivered', 'customer', $2)`,
+      [id, req.customerId],
+    );
+    await client.query("COMMIT");
+    res.json({ id, status: "delivered" });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    console.error(err);
+    res.status(500).json({ error: "Something went wrong confirming delivery" });
+  } finally {
+    client.release();
   }
 });
 
