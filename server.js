@@ -13,6 +13,7 @@ const publicRouter = require("./routes/publicRoutes"); // remember: your file is
 const vendorProfileRouter = require("./routes/vendorProfile");
 const customerAuthRouter = require("./routes/customerAuth");
 const customerProfileRouter = require("./routes/customerProfile");
+const customerAddressesRouter = require("./routes/customerAddresses");
 const vendorZoneFeesRouter = require("./routes/vendorZoneFees");
 const vendorDashboardRouter = require("./routes/vendorDashboard");
 const vendorAnalyticsRouter = require("./routes/vendorAnalytics");
@@ -87,6 +88,7 @@ app.use("/api/menu-items", menuItemsRouter);
 app.use("/api/orders", ordersRouter);
 app.use("/api/vendor", vendorProfileRouter);
 app.use("/api/customer/auth", customerAuthRouter);
+app.use("/api/customer/addresses", customerAddressesRouter);
 app.use("/api/customer", customerProfileRouter);
 app.use("/api/vendor/zone-fees", vendorZoneFeesRouter);
 app.use("/api/vendor/dashboard", vendorDashboardRouter);
